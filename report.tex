@@ -1,0 +1,923 @@
+\documentclass[conference]{IEEEtran}
+
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{listings}
+\usepackage{stfloats}
+\usepackage{hyperref}
+
+% Prevent two-column figure* floats from queuing up into sparse pages before appendices
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.88}
+\renewcommand{\dbltopfraction}{0.92}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\dblfloatpagefraction}{0.75}
+\setcounter{topnumber}{3}
+\setcounter{dbltopnumber}{2}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=green!45!black,
+    urlcolor=blue!70!black
+}
+
+\lstset{
+    language=Python,
+    basicstyle=\ttfamily\footnotesize,
+    columns=fixed,
+    keepspaces=true,
+    keywordstyle=\color{blue!70!black}\bfseries,
+    commentstyle=\color{green!45!black}\itshape,
+    stringstyle=\color{red!60!black},
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    numbersep=8pt,
+    frame=lines,
+    framerule=0.6pt,
+    rulecolor=\color{black!50},
+    backgroundcolor=\color{gray!4},
+    breaklines=false,
+    showstringspaces=false,
+    tabsize=4,
+    xleftmargin=18pt,
+    framexleftmargin=18pt,
+    aboveskip=8pt,
+    belowskip=10pt,
+    captionpos=b
+}
+
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Always}{\square}
+\newcommand{\Eventually}{\Diamond}
+\newcommand{\Until}{\mathbf{U}}
+\newcommand{\WeakUntil}{\mathbf{W}}
+\newcommand{\Release}{\mathbf{R}}
+\newcommand{\Next}{\bigcirc}
+\newcommand{\WeakNext}{\bigcirc_w}
+\newcommand{\Implies}{\rightarrow}
+\newcommand{\rhoSafe}{\rho_{\text{safe}}}
+\newcommand{\rhoNS}{\rho_{\text{ns}}}
+
+\begin{document}
+
+\title{STL and $\text{LTL}_f$ Falsification of a PPO Highway-Driving Policy with Safety and Non-Safety Specifications}
+
+\author{
+\IEEEauthorblockN{Hadi and Hibah Syed}
+\IEEEauthorblockA{\textit{Department of Electrical and Computer Engineering} \\
+\textit{ECE 563: Hybrid Control Systems}\\
+Final Research Report}
+}
+
+\maketitle
+
+\begin{abstract}
+Reinforcement learning controllers for autonomous driving are difficult to verify formally because a neural network policy interacts in closed loop with continuous vehicle dynamics and discrete traffic events. Black-box falsification with Signal Temporal Logic (STL) is a practical alternative, but most setups only check a single safety invariant and ignore non-safety properties as well as qualitative Linear Temporal Logic (LTL). In this project, we build an STL and finite-trace LTL ($\text{LTL}_f$) monitoring, falsification, and retraining pipeline for a Proximal Policy Optimization (PPO) highway-driving policy using a kinematic bicycle model. Along with lane-gated headway safety, we include two conditional non-safety specifications, progress (liveness) and non-emergency comfort, expressed in both quantitative STL and Boolean $\text{LTL}_f$ over shared atomic propositions. We test Uniform Random Search, CMA-ES, and GP-LCB across three traffic scenarios (aggressive cut-in, sudden emergency braking, and low-friction braking). Our results show three main points: (i) in cut-in tests, $18.3\%$ of rollouts stay safe but violate conditional progress, which a safety-only monitor misses; (ii) quantitative STL guidance lets GP-LCB achieve $100\%$ non-safety falsification in all three scenarios (compared to $0\%$ for Boolean $\text{LTL}_f$ in emergency and low-friction braking) and find $2\times$--$4\times$ deeper violations in cut-ins ($-21.51\text{ m}$ vs.\ $-10.44\text{ m}$ for safety; $-3.18$ vs.\ $-0.78$ for non-safety), while maintaining $100\%$ STL-to-$\text{LTL}_f$ soundness; and (iii) retraining PPO with both safety and non-safety STL shaping removes all collisions, reaches $0\%$ safety violations and $0\%$ GP-LCB falsification in emergency and low-friction braking, increases nominal cruising speed from $15.78$ to $17.96\text{ m/s}$, and raises cut-in non-safety robustness from $-0.52$ to $+0.15$. The NumPy monitor evaluates all STL and $\text{LTL}_f$ specs on a 161-step trace in $0.302\text{ ms}$ ($0.018\text{ ms}$ for safety STL; $0.078\text{ ms}$ for all $\text{LTL}_f$ specs), which is less than $1\%$ of the $50\text{ ms}$ control step.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Signal Temporal Logic (STL), Finite-Trace Linear Temporal Logic ($\text{LTL}_f$), Adversarial Falsification, Bayesian Optimization, CMA-ES, Proximal Policy Optimization (PPO), Autonomous Driving, Hybrid Control Systems.
+\end{IEEEkeywords}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+% =====================================================================
+
+Neural network policies trained with reinforcement learning are increasingly used to map vehicle sensor readings directly to acceleration and steering commands. When a neural policy controls continuous vehicle kinematics while reacting to discrete traffic events like lane cut-ins, sudden lead braking, or slippery roads, the closed-loop system behaves as a hybrid control system. Because neural policies have no closed-form stability certificates and the closed-loop dynamics are nonlinear, standard reachability verification does not scale.
+
+Simulation-based \emph{adversarial falsification}~\cite{corso2021,tuncali2018} turns verification into a black-box optimization problem: given a temporal logic specification $\varphi$ and a bounded disturbance space $\Theta$, search for a disturbance vector $\theta^* \in \Theta$ that minimizes the robustness margin $\rho(\varphi, x(\theta))$. Signal Temporal Logic (STL)~\cite{fainekos2009,donze2010} gives real-valued robustness scores over continuous trajectories, which turns a binary pass/fail check into a smooth objective that works well with CMA-ES~\cite{hansen2001} and Gaussian Process Lower Confidence Bound (GP-LCB) optimization~\cite{srinivas2010}.
+
+In practice, two issues show up repeatedly in automotive falsification setups:
+\begin{enumerate}
+    \item \textbf{Checking only safety:} Most benchmarks evaluate only a single headway safety invariant, $\Always(d(t) \ge \tau v(t) + d_{\min})$. A controller can get a high safety margin simply by driving overly slowly on an open road. On the other hand, if we add unconditional speed or comfort specs, they clash with safety: whenever the lead car brakes hard, the ego car has to brake hard and slow down, which would trigger false comfort and progress failures.
+    \item \textbf{Treating LTL and STL separately:} Finite-trace Linear Temporal Logic ($\text{LTL}_f$)~\cite{degiacomo2013} is a natural way to state discrete-mode rules and liveness over Boolean atomic propositions (e.g., $\Always(\text{road\_clear} \Implies \Eventually(\text{cruising} \lor \neg\text{road\_clear}))$), while STL adds real-valued margins and explicit time windows. Putting both in the same monitor lets us check that they agree and directly test how much continuous STL robustness helps search compared to Boolean $\text{LTL}_f$.
+\end{enumerate}
+
+\subsection{Project Overview}
+The main parts of this project are:
+\begin{itemize}
+    \item \textbf{Combined 3-Spec STL and $\text{LTL}_f$ Monitor:} A vectorized NumPy STL monitor paired with an $\text{LTL}_f$ evaluator using the exact same physical thresholds for Safety, Conditional Progress, and Conditional Comfort, running in $0.302\text{ ms}$ per trace with runtime soundness checks.
+    \item \textbf{Conditional Non-Safety Specs:} Conditional progress (liveness) and non-emergency comfort specs that do not penalize necessary emergency braking, while still catching policies that crawl on clear roads.
+    \item \textbf{Falsification \& STL-vs-$\text{LTL}_f$ Benchmark:} Multi-seed comparison of Uniform Random Search, CMA-ES, and GP-LCB across three highway scenarios, measuring how often safe runs still fail non-safety specs and comparing quantitative STL guidance against Boolean $\text{LTL}_f$ guidance.
+    \item \textbf{STL-Guided Retraining Ablation:} A 3-way comparison of Baseline PPO, Safety-Only STL retraining ($w_{\text{stl}}=0.5, w_{\text{ns}}=0$), and Joint safety STL and non-safety STL retraining ($w_{\text{stl}}=0.5, w_{\text{ns}}=0.25$) using 100-sample Monte Carlo tests and 5-seed falsification.
+\end{itemize}
+
+% =====================================================================
+\section{Related Work}
+\label{sec:related}
+% =====================================================================
+
+Fainekos and Pappas~\cite{fainekos2009} introduced quantitative robustness semantics for Metric Temporal Logic (MTL), and Donz\'e and Maler~\cite{donze2010} extended these ideas to spatial and time robustness for STL. Tools like RTAMT~\cite{yamaguchi2025} implement fast online STL monitoring for cyber-physical systems. For finite-horizon Boolean specs, De Giacomo and Vardi~\cite{degiacomo2013} formalized $\text{LTL}_f$, which fits fixed-length RL episodes well.
+
+For autonomous driving, Tuncali et al.~\cite{tuncali2018} used STL robustness minimization to generate adversarial test scenarios for ML-based controllers, and Corso et al.~\cite{corso2021} surveyed black-box falsification methods including CMA-ES~\cite{hansen2001} and Bayesian Optimization (GP-LCB~\cite{srinivas2010}). Here we build on those methods by evaluating STL and $\text{LTL}_f$ side by side on the same three driving specs, adding conditional non-safety specs to both falsification and PPO retraining, and measuring the practical gap between quantitative STL and Boolean $\text{LTL}_f$ search objectives.
+
+% =====================================================================
+\section{Hybrid System Model and PPO Control}
+\label{sec:system}
+% =====================================================================
+
+\subsection{Kinematic Bicycle Ego Dynamics}
+The ego vehicle state $s_{\text{ego}}(t) = [x(t), y(t), \psi(t), v(t)]^\top$ (longitudinal position, lateral offset, heading, and forward speed) evolves under continuous control $u(t) = [a(t), \delta(t)]^\top$ via the kinematic bicycle ODEs:
+\begin{equation}
+\label{eq:bicycle}
+\begin{aligned}
+    \dot{x} &= v \cos(\psi + \beta), & \dot{y} &= v \sin(\psi + \beta), \\
+    \dot{\psi} &= \frac{v}{\ell_r} \sin(\beta), & \dot{v} &= a_{\text{eff}},
+\end{aligned}
+\end{equation}
+where $\beta$ and $a_{\text{eff}}$ are
+\begin{align}
+    \beta &= \arctan\!\left(\frac{\ell_r}{\ell_f + \ell_r} \tan(\delta_{\text{eff}})\right), \\
+    \delta_{\text{eff}} &= \operatorname{clip}(\delta, -\delta_{\text{sat}}, \delta_{\text{sat}}), \\
+    a_{\text{eff}} &= \operatorname{clip}\!\big(a,\, \max(a_{\min}, -\mu g),\, \min(a_{\max}, \mu g)\big).
+\end{align}
+Physical parameters are $\ell_f = 1.2\text{ m}$, $\ell_r = 1.6\text{ m}$, vehicle length $L_{\text{veh}} = 4.5\text{ m}$, width $W_{\text{veh}} = 2.0\text{ m}$, $\delta_{\text{sat}} = 25^\circ$, $a_{\min} = -6.0\text{ m/s}^2$, $a_{\max} = 3.5\text{ m/s}^2$, $g = 9.81\text{ m/s}^2$, and road friction $\mu \in (0, 1]$, with $v \ge 0$ enforced (no reverse motion). Equation~\eqref{eq:bicycle} is integrated via 4th-order Runge--Kutta (RK4) at $\Delta t = 0.05\text{ s}$ over horizon $T = 8.0\text{ s}$ ($N = 161$ samples).
+
+\subsection{Parametric Lead Vehicle and Overlap Semantics}
+A scripted lead vehicle executes disturbance maneuvers parameterized by $\theta$: (i) step braking $a_{\text{brake}} \le 0$ for $t \ge t_{\text{brake}}$ with $v_{\text{lead}} \ge 0$; and (ii) a smooth cubic cut-in from $y_{0,\text{lead}}$ to $y_{\text{target}}$ over $[t_{\text{cut}}, t_{\text{cut}} + D_{\text{cut}}]$:
+\begin{align}
+    y_{\text{lead}}(t) &= y_{0,\text{lead}} + (y_{\text{target}} - y_{0,\text{lead}})\big(3\alpha^2 - 2\alpha^3\big), \\
+    \alpha &= \frac{t - t_{\text{cut}}}{D_{\text{cut}}} \in [0, 1].
+\end{align}
+The bumper-to-bumper longitudinal gap is
+\begin{equation}
+    d_{\text{rel}}(t) = \big(x_{\text{lead}}(t) - x_{\text{ego}}(t)\big) - L_{\text{veh}}.
+\end{equation}
+Both the environment collision detector and the STL/$\text{LTL}_f$ monitors share identical two-axis overlap predicates:
+\begin{align}
+    \text{in\_lane}(t) &\iff |y_{\text{lead}}(t) - y_{\text{ego}}(t)| < 1.8\text{ m}, \\
+    \text{blocking}(t) &\iff \text{in\_lane}(t) \land \big(d_{\text{rel}}(t) > -9.0\text{ m}\big).
+\end{align}
+A lead vehicle in the adjacent lane or entirely behind the ego ($d_{\text{rel}} \le -2L_{\text{veh}} = -9.0\text{ m}$) imposes no headway constraint. Episodes terminate on collision ($\text{blocking} \land d_{\text{rel}} \le 0$) or lane departure ($|y_{\text{ego}}| > 3.5\text{ m}$), and truncate at $t = 8.0\text{ s}$.
+
+\subsection{PPO Actor-Critic Controller and Reward Shaping}
+The Gymnasium~\cite{towers2024} environment exposes a 6-D observation vector
+\begin{equation}
+    o_t = \big[d_{\text{rel}},\; v_{\text{lead}} - v_{\text{ego}},\; v_{\text{ego}},\; y_{\text{ego}},\; \psi_{\text{ego}},\; y_{\text{lead}} - y_{\text{ego}}\big]^\top,
+\end{equation}
+normalized by fixed scales. The ActorCritic network uses separate 2-layer 64-unit $\tanh$ MLPs for actor and critic with orthogonal initialization. The actor samples raw normalized actions with defined noise $u_{\text{raw}} \sim \mathcal{N}(\mu_\phi(o_t), \operatorname{diag}(\sigma^2))$ with $\log\sigma \in [-3.0, 0.5]$, while the environment applies
+\begin{equation}
+    u_{\text{env}} = \operatorname{clip}\!\big(u_{\text{raw}} \odot [3.5, 0.35],\; [-6.0, -0.35],\; [3.5, 0.35]\big).
+\end{equation}
+PPO stores the pre-clip actions $u_{\text{raw}}$ so the policy ratios stay exact, and defines the critic value at the $8.0\text{ s}$ timeout.
+
+The per-step reward combines nominal driving objectives with optional safety ($w_{\text{stl}}$) and non-safety ($w_{\text{ns}}$) STL shaping:
+\begin{align}
+    r_t &= r_{\text{speed}} + r_{\text{safety}} + r_{\text{comfort}} + r_{\text{coll}} + r_{\text{off}} \nonumber \\
+        &\quad + w_{\text{stl}}\, r_{\text{stl}} + w_{\text{ns}}\, r_{\text{stl\_ns}}, \label{eq:reward}
+\end{align}
+where $r_{\text{speed}} = -0.15\big((v_{\text{ego}} - v_{\text{des}})/v_{\text{des}}\big)^2$ ($v_{\text{des}} = 22.0\text{ m/s}$), $r_{\text{coll}} = -60.0\,\mathbb{I}_{\text{coll}}$, $r_{\text{off}} = -25.0\,\mathbb{I}_{\text{off}}$, and
+\begin{align}
+    r_{\text{comfort}} &= -0.02\left(\frac{a}{3.5}\right)^2 - 0.05\left(\frac{\delta}{0.35}\right)^2 \nonumber \\
+                       &\quad - 0.10\,y_{\text{ego}}^2 - 0.05\,\psi_{\text{ego}}^2.
+\end{align}
+When $\text{blocking}$ holds and headway margin $h = d_{\text{rel}} - (\tau v_{\text{ego}} + d_{\min}) < 0$, $r_{\text{safety}}$ penalizes $(h / d_{\text{safe}})^2$ and negative relative speed $v_{\text{rel}}$ (else $+0.1$). During retraining, $r_{\text{stl}}$ adds quadratic violation and anticipatory closing-rate penalties for $h < 4.0\text{ m}$, while $r_{\text{stl\_ns}}$ penalizes clear-road crawling ($v_{\text{ego}} < 18\text{ m/s}$) and non-emergency actuator excursions ($|a| > 3.0\text{ m/s}^2$, $|\delta| > 20^\circ$). Table~\ref{tab:ppo_hyper} summarizes all training and retraining hyperparameters.
+
+\begin{table}[ht]
+\centering
+\caption{PPO Baseline Training and STL-Retraining Hyperparameters.}
+\label{tab:ppo_hyper}
+\scriptsize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Baseline PPO} & \textbf{STL-Retrained PPO} \\
+\midrule
+Network architecture & 2$\times$64 $\tanh$ (sep.\ A/C) & Warm-started from baseline \\
+Total timesteps & $200{,}000$ (98 updates) & $150{,}000$ (74 updates) \\
+Rollout / minibatch / epochs & $2048$ / $64$ / $10$ & $2048$ / $64$ / $10$ \\
+Learning rate / entropy & $3\times 10^{-4}$ / $10^{-3}$ & $1.5\times 10^{-4}$ / $5\times 10^{-4}$ \\
+GAE $\gamma$ / $\lambda$ / clip $\epsilon$ & $0.99$ / $0.95$ / $0.20$ & $0.99$ / $0.95$ / $0.20$ \\
+Grad clip (actor \& critic) & $0.5$ (separate) & $0.5$ (separate) \\
+STL shaping ($w_{\text{stl}}$ / $w_{\text{ns}}$) & $0.0$ / $0.0$ & $0.5$ / $0.25$ (integrated) \\
+Training scenarios & Nominal + mod.\ brake & 25\% Nom, 25\% A/B/C each \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Unified STL and $\text{LTL}_f$ Specification Framework}
+\label{sec:logic}
+% =====================================================================
+
+\subsection{Quantitative STL Semantics}
+Let $\rho_x(\varphi, t) \triangleq \rho(\varphi, x, t) \in \R$ denote Donz\'e and Maler's~\cite{donze2010} spatial robustness of formula $\varphi$ on sampled trace $x(t_0),\dots,x(t_{N-1})$ at time $t$. For atomic predicate $\mu \equiv (f(x(t)) \ge 0)$:
+\begin{align}
+    \rho_x(\mu, t) &= f(x(t)), \\
+    \rho_x(\neg\varphi, t) &= -\rho_x(\varphi, t), \\
+    \rho_x(\varphi_1 \land \varphi_2, t) &= \min\!\big(\rho_x(\varphi_1, t),\; \rho_x(\varphi_2, t)\big), \\
+    \rho_x(\varphi_1 \lor \varphi_2, t) &= \max\!\big(\rho_x(\varphi_1, t),\; \rho_x(\varphi_2, t)\big), \\
+    \rho_x(\varphi_1 \Implies \varphi_2, t) &= \max\!\big(-\rho_x(\varphi_1, t),\; \rho_x(\varphi_2, t)\big), \\
+    \rho_x(\Always_{[a,b]}\varphi, t) &= \min_{t' \in [t+a,\, t+b]} \rho_x(\varphi, t'), \\
+    \rho_x(\Eventually_{[a,b]}\varphi, t) &= \max_{t' \in [t+a,\, t+b]} \rho_x(\varphi, t').
+\end{align}
+From these primitives, we construct the \emph{bounded response} pattern $\Always_{[0, T-\tau]}(\varphi_{\text{trig}} \Implies \Eventually_{[0,\tau]} \varphi_{\text{targ}})$ used for conditional progress.
+
+\subsection{Qualitative Finite-Trace LTL ($\text{LTL}_f$) Semantics}
+Over a finite Boolean trace $\pi = \pi_0 \dots \pi_{N-1}$ of atomic propositions $\mathcal{AP}$, $\text{LTL}_f$~\cite{degiacomo2013} evaluates at index $k \in \{0,\dots,N-1\}$:
+\begin{align}
+    (\pi, k) \models p &\iff p \in \pi_k, \qquad p \in \mathcal{AP}, \\
+    (\pi, k) \models \Next \varphi &\iff (k + 1 < N) \land (\pi, k+1) \models \varphi, \\
+    (\pi, k) \models \Always \varphi &\iff \forall j \in [k, N-1],\; (\pi, j) \models \varphi, \\
+    (\pi, k) \models \Eventually \varphi &\iff \exists j \in [k, N-1],\; (\pi, j) \models \varphi, \\
+    (\pi, k) \models \varphi_1 \Until \varphi_2 &\iff \exists j \in [k, N-1],\; (\pi, j) \models \varphi_2 \nonumber \\
+    &\qquad \land \forall i \in [k, j),\; (\pi, i) \models \varphi_1.
+\end{align}
+A trace satisfies $\varphi$ iff $(\pi, 0) \models \varphi$.
+
+\subsection{Shared Atomic Propositions and Soundness Bridge}
+Table~\ref{tab:aps} defines the 6 atomic propositions extracted from continuous trajectories using thresholds shared identically between \texttt{STLMonitor} and \texttt{LTLMonitor} ($\tau = 1.2\text{ s}$, $d_{\min} = 5.0\text{ m}$, $d_{\text{eff}} = d_{\text{rel}}$ when blocking else $200\text{ m}$, and headway margin $h = d_{\text{eff}} - (\tau v_{\text{ego}} + d_{\min})$).
+
+\begin{table}[ht]
+\centering
+\caption{Shared Atomic Propositions Extracted from Continuous Traces.}
+\label{tab:aps}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Atomic Prop.} & \textbf{Physical Predicate Definition} \\
+\midrule
+\texttt{lead\_blocking} & $|y_{\text{lead}} - y_{\text{ego}}| < 1.8\text{ m} \land d_{\text{rel}} > -9.0\text{ m}$ \\
+\texttt{safe\_headway} & $h(t) = d_{\text{eff}}(t) - (1.2\,v_{\text{ego}}(t) + 5.0) \ge 0$ \\
+\texttt{road\_clear} & $\neg\text{blocking} \lor (v_{\text{lead}} \ge 18\text{ m/s} \land d_{\text{eff}} \ge 31.4\text{ m})$ \\
+\texttt{cruising} & $v_{\text{ego}} \ge v_{\text{des}} - 4.0 = 18.0\text{ m/s}$ \\
+\texttt{emergency} & $\text{blocking} \land (h < 2.0\text{ m} \lor v_{\text{lead}} - v_{\text{ego}} < -3.0\text{ m/s})$ \\
+\texttt{comfortable} & $|a| \le 3.0\text{ m/s}^2 \land |\delta| \le 20^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{proposition}[STL-to-$\text{LTL}_f$ Soundness]
+\label{prop:sound}
+Because predicate zero-level sets are identical, positive STL robustness strictly implies qualitative $\text{LTL}_f$ satisfaction for invariance and conditional comfort:
+\begin{equation}
+    \rho_x(\varphi, 0) > 0 \implies \pi(x) \models \varphi_{\text{LTL}_f}, \qquad \varphi \in \{\varphi_{\text{safe}},\, \varphi_{\text{comfort}}\}.
+\end{equation}
+For conditional progress ($\tau_p = 3.0\text{ s}$), bounded STL enforces the deadline $\Eventually_{[0, \tau_p]}$ on $[0, T-\tau_p]$ to prevent end-of-horizon truncation artifacts, whereas unbounded $\text{LTL}_f$ checks $\Eventually$ over all $t \in [0, T]$.
+\end{proposition}
+
+\begin{table*}[t]
+\centering
+\caption{Unified 3-Specification Automotive Suite (Safety, Conditional Progress, Conditional Comfort in STL and $\text{LTL}_f$).}
+\label{tab:specs}
+\scriptsize
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Spec} & \textbf{Class / Type} & \textbf{Quantitative STL Formula ($\tau_p = 3.0\text{ s}$)} & \textbf{Qualitative $\text{LTL}_f$ Formula} \\
+\midrule
+$\varphi_{\text{safe}}$ & Safety / Invariance & $\Always\big(d_{\text{eff}} - (\tau v_{\text{ego}} + d_{\min}) \ge 0\big)$ & $\Always(\text{lead\_blocking} \Implies \text{safe\_headway})$ \\
+\midrule
+$\varphi_{\text{progress}}$ & Non-Safety / Liveness & $\Always_{[0, T-\tau_p]}\big(\text{clear}(x) \Implies \Eventually_{[0,\tau_p]}(v_{\text{ego}} \ge 18 \lor \neg\text{clear}(x))\big)$ & $\Always(\text{road\_clear} \Implies \Eventually(\text{cruising} \lor \neg\text{road\_clear}))$ \\
+$\varphi_{\text{comfort}}$ & Non-Safety / Comfort & $\Always\big((\neg\text{blocking} \lor (h \ge 2 \land v_{\text{ego}}-v_{\text{lead}} \le 3)) \Implies (|a| \le 3 \land |\delta| \le 20^\circ)\big)$ & $\Always(\neg\text{emergency} \Implies \text{comfortable})$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:specs} lists all three specifications. Conditioning $\varphi_{\text{progress}}$ on \texttt{road\_clear} and $\varphi_{\text{comfort}}$ on $\neg\text{emergency}$ uses STL implication, $\rho_x(\varphi_1 \Implies \varphi_2, t) = \max(-\rho_x(\varphi_1, t), \rho_x(\varphi_2, t))$. Whenever the condition is false ($\rho_x(\varphi_1, t) < 0$, such as during emergency braking or behind a slow lead vehicle), $-\rho_x(\varphi_1, t) > 0$, so the implication passes automatically with positive margin. That way, braking hard to avoid a crash does not trigger false comfort or progress failures, while a policy that crawls on an empty road still fails progress. Because acceleration and steering have different units, we scale the steering margin in \texttt{comfortable} by $a_{\max}/\delta_{\max}$ into $\text{m/s}^2$-equivalent units so neither axis dominates $\min(\cdot, \cdot)$. The combined non-safety and overall robustness scores are
+\begin{align}
+    \rhoNS &= \min(\rho_{\text{progress}},\; \rho_{\text{comfort}}), \\
+    \rho_{\text{total}} &= \min(\rhoSafe,\; 0.5\,\rhoNS).
+\end{align}
+
+\subsection{How STL and Boolean $\text{LTL}_f$ Differ and Why Both Are Tested}
+Although both formalisms express the exact same three driving requirements, they behave differently as verification and search signals:
+\begin{itemize}
+    \item \textbf{Boolean $\text{LTL}_f$ (Qualitative):} Evaluates each trace to a binary pass/fail verdict ($+1$ if satisfied, $-1$ if violated). It is natural for reporting specification pass rates across Monte Carlo runs, but as a falsification objective it creates a flat step landscape: every failing trajectory scores $-1$ regardless of whether it barely grazed a bound or caused a severe crash, giving optimizers no slope to follow.
+    \item \textbf{Quantitative STL (Continuous):} Evaluates each trace to a real-valued robustness margin $\rho \in \R$ (in meters, $\text{m/s}$, or $\text{m/s}^2$) while enforcing explicit finite-time deadlines ($\Eventually_{[0, \tau_p]}$). A positive margin measures safety cushion, while a negative margin measures violation severity, creating a smooth landscape for surrogate and evolutionary optimizers.
+\end{itemize}
+We test both side by side for two reasons: first, to verify runtime soundness (Proposition~\ref{prop:sound}) across all simulated rollouts; second, to directly measure how much continuous STL margins improve falsification depth and discovery rate compared to Boolean $\text{LTL}_f$ verdicts on the exact same scenarios.
+
+% =====================================================================
+\section{Adversarial Falsification and Retraining}
+\label{sec:falsification}
+% =====================================================================
+
+With the system model and specifications defined, we now formulate the black-box falsification problem, describe the three search algorithms compared, and set up the STL-guided retraining ablation.
+
+\subsection{Search Formulation and Traffic Scenarios}
+Falsification solves $\theta^* = \arg\min_{\theta \in \Theta} J(\theta)$ in normalized unit-cube coordinates $u \in [0, 1]^d$, where $J(\theta)$ can be any STL objective (\texttt{safety}, \texttt{progress}, \texttt{comfort}, \texttt{nonsafety}, \texttt{composite}) or a Boolean $\text{LTL}_f$ objective ($+1$ if satisfied, $-1$ if violated). Working in $[0,1]^d$ rather than raw physical units matters because the parameter ranges vary widely (e.g., $d_{\text{init}} \in [15, 40]\text{ m}$ vs.\ $y_{\text{target}} \in [-0.3, 0.3]\text{ m}$ or $\mu_{\text{road}} \in [0.35, 0.70]$); normalizing puts every axis on the same scale for GP length-scales and CMA-ES step sizes. Table~\ref{tab:scenarios} lists the three scenarios. Before each benchmark, \texttt{assert\_initially\_safe} checks that $\rhoSafe(0) > 0$ at all $2^d$ corners plus 200 random interior points. At $v_{0,\text{ego}} = 20\text{ m/s}$, an in-lane lead car closer than $d_{\text{init}} = 1.2(20) + 5 + 4.5 = 33.5\text{ m}$ would already violate safety at $t=0$ before the controller does anything, so this check ensures every counterexample is an actual closed-loop failure.
+
+\begin{table}[ht]
+\centering
+\caption{Adversarial Disturbance Domains $\Theta$.}
+\label{tab:scenarios}
+\scriptsize
+\begin{tabular}{@{}lcl@{}}
+\toprule
+\textbf{Scenario} & $d$ & \textbf{Searched Bounds ($\Theta$) \& Fixed Params} \\
+\midrule
+A: Cut-In & 5 & $t_{\text{cut}} \in [1,4]\text{ s}$, $D_{\text{cut}} \in [1.5,3]\text{ s}$, $d_{\text{init}} \in [15,40]\text{ m}$, \\
+& & $v_{0,\text{lead}} \in [16,22]\text{ m/s}$, $y_{\text{target}} \in [-0.3,0.3]\text{ m}$; $y_{0,\text{lead}}=3.5$ \\
+\midrule
+B: Emerg. & 4 & $t_{\text{brake}} \in [1,3.5]\text{ s}$, $a_{\text{brake}} \in [-7,-2.5]\text{ m/s}^2$, \\
+Brake & & $d_{\text{init}} \in [34,48]\text{ m}$, $v_{0,\text{lead}} \in [20,24]\text{ m/s}$; $\mu=1.0$ \\
+\midrule
+C: Low- & 4 & $t_{\text{brake}} \in [1.2,3.8]\text{ s}$, $a_{\text{brake}} \in [-6.5,-2.5]\text{ m/s}^2$, \\
+Friction & & $d_{\text{init}} \in [34,48]\text{ m}$, $\mu_{\text{road}} \in [0.35,0.70]$; $v_{0,\text{lead}}=22$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Falsification Methods}
+We compare three black-box falsification algorithms under identical evaluation budgets ($N_{\text{iter}} = 40$, 5 seeds $\{42,\dots,46\}$):
+\begin{enumerate}
+    \item \textbf{Uniform Random Search:} Draws independent disturbance vectors uniformly from $[0,1]^d$. It requires no surrogate or state memory and serves as a simple Monte Carlo baseline, but it cannot learn from earlier rollouts and often misses small or corner failure regions.
+    \item \textbf{CMA-ES~\cite{hansen2001}:} Covariance Matrix Adaptation Evolution Strategy is a derivative-free evolutionary optimizer ($\sigma_0 = 0.25$, bounds $[0,1]^d$). Each generation, it samples candidates from a multivariate Gaussian, simulates them, and updates its mean and covariance matrix toward the lowest-robustness samples, adapting to coupled parameter directions without building a global surrogate.
+    \item \textbf{GP-LCB~\cite{srinivas2010}:} Gaussian Process Lower Confidence Bound is a Bayesian Optimization method that builds a surrogate model of the robustness score. Starting from $8$ random samples, it fits a Gaussian Process (Mat\'ern-5/2 kernel) to estimate the predicted robustness $\hat{\mu}(u)$ and uncertainty $\hat{\sigma}(u)$ across $[0,1]^d$. At each step, it picks the next disturbance by minimizing $\alpha_{\text{LCB}}(u) = \hat{\mu}(u) - \kappa\hat{\sigma}(u)$ ($\kappa = 2.0$), which trades off testing points with low predicted robustness against exploring uncertain regions (Algorithm~\ref{alg:bo}).
+\end{enumerate}
+
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.90\textwidth]{results/fig2_falsification_convergence.png}
+    \caption{Multi-seed falsification convergence (mean $\pm$ 1 std running-best $\rhoSafe$ across 5 seeds) for all three solvers.}
+    \label{fig:conv}
+\end{figure*}
+
+\begin{algorithm}[ht]
+\caption{GP-LCB Falsification Loop}
+\label{alg:bo}
+\scriptsize
+\begin{algorithmic}[1]
+\REQUIRE Policy $\pi_\phi$, domain $\Theta$, objective $J$, budget $N_{\text{iter}}$, $n_{\text{init}} = 8$
+\STATE Check that initial states in $\Theta$ satisfy $\rhoSafe(0) > 0$
+\STATE Run $n_{\text{init}}$ random rollouts $u_i \in [0,1]^d$ and record scores $y_i = J(\theta_i)$
+\FOR{$k = n_{\text{init}} + 1$ to $N_{\text{iter}}$}
+    \STATE Fit GP surrogate to observed pairs $\{(u_i, y_i)\}_{i=1}^{k-1}$
+    \STATE Find $u_k \in [0,1]^d$ minimizing $\hat{\mu}(u) - \kappa\hat{\sigma}(u)$ (via random search + L-BFGS-B)
+    \STATE Map $u_k \to \theta_k \in \Theta$, simulate rollout, and evaluate $y_k = J(\theta_k)$
+\ENDFOR
+\RETURN Worst disturbance $\theta^*$ and its trajectory $x(\theta^*)$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{STL-Guided PPO Retraining}
+To test whether STL feedback can harden the controller against these disturbances, we warm-start from the best baseline PPO checkpoint, reset $\sigma = [0.25, 0.08]$, and fine-tune for $150{,}000$ steps ($\text{lr}=1.5\times 10^{-4}$) on a 4-way disturbance mixture (25\% nominal, 25\% each of Scenarios A, B, and C) under two configurations: \emph{Safety-Only STL} ($w_{\text{stl}}=0.5, w_{\text{ns}}=0$) and \emph{Joint Safety + Non-Safety STL} ($w_{\text{stl}}=0.5, w_{\text{ns}}=0.25$).
+
+% =====================================================================
+\section{Experimental Results and Analysis}
+\label{sec:results}
+% =====================================================================
+
+\subsection{Baseline PPO Training and Safety Falsification}
+Baseline PPO trained for $200{,}704$ steps ($98$ updates); checkpoint selection picked update $28$ ($57{,}344$ steps, eval return $12.68$, mean $\rhoSafe = +3.98\text{ m}$, $0$ collisions). On nominal cruising, it achieves return $13.40$, mean speed $16.11\text{ m/s}$, and $\rhoSafe = +6.50\text{ m}$ (Fig.~\ref{fig:training}).
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=\columnwidth]{results/training_curves.png}
+    \caption{Baseline PPO training loss, episode reward, and evaluation $\rhoSafe$.}
+    \label{fig:training}
+\end{figure}
+
+Table~\ref{tab:main_bench} gives the 5-seed safety falsification results. All three solvers reach $100\%$ falsification on the baseline policy, but GP-LCB consistently finds the worst violations with almost no variance across seeds ($-21.51 \pm 0.01\text{ m}$ in A, $-19.95 \pm 0.00\text{ m}$ in B, $-17.92 \pm 0.09\text{ m}$ in C), beating CMA-ES by $0.7$--$1.2\text{ m}$ and Random Search by $2.6$--$3.7\text{ m}$. The failure behavior also differs by scenario: Scenario A has $0\%$ collisions even with $-21.51\text{ m}$ headway violations because the lead car cuts into the required time-headway buffer ($\tau v_{\text{ego}} + d_{\min} \approx 29\text{ m}$) at a moderate relative speed without closing all the way to $d_{\text{rel}} \le 0$. Scenarios B and C produce actual rear-end collisions ($100\%$ of seeds for GP-LCB and CMA-ES), and both methods find collisions roughly twice as fast as Random Search ($5.6$--$6.6$ vs.\ $12.2$ iterations in B; $100\%$ vs.\ $80\%$ in C). Figs.~\ref{fig:conv}, \ref{fig:traces}, and \ref{fig:heatmaps} show convergence, worst-case trajectories, and 2D robustness slices.
+
+\begin{table*}[!t]
+\centering
+\caption{Multi-Seed Safety Falsification Benchmark on Baseline PPO (5 seeds $\times$ 40 iterations).}
+\label{tab:main_bench}
+\scriptsize
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{Scenario} & \textbf{Solver} & \textbf{Falsif.} & \textbf{Coll.\ Seed} & \textbf{1st Viol.\ Iter} & \textbf{1st Coll.\ Iter} & \textbf{Mean Min $\rhoSafe$ (m)} & \textbf{Best $\rhoSafe$ (m)} & \textbf{Eval (s)} \\
+\midrule
+\multirow{3}{*}{A: Cut-In}
+& Uniform Random & 100\% & 0\% & $1.8 \pm 1.2$ & N/A & $-18.87 \pm 0.83$ & $-19.58$ & 0.072 \\
+& CMA-ES & 100\% & 0\% & $1.4 \pm 0.5$ & N/A & $-20.80 \pm 0.65$ & $-21.39$ & 0.063 \\
+& GP-LCB & 100\% & 0\% & $1.8 \pm 1.2$ & N/A & $\mathbf{-21.51 \pm 0.01}$ & $\mathbf{-21.53}$ & 0.188 \\
+\midrule
+\multirow{3}{*}{B: Emerg.\ Brake}
+& Uniform Random & 100\% & 100\% & $3.2 \pm 2.0$ & $12.2 \pm 9.4$ & $-16.26 \pm 0.46$ & $-16.78$ & 0.061 \\
+& CMA-ES & 100\% & 100\% & $3.0 \pm 1.8$ & $\mathbf{5.6 \pm 2.9}$ & $-18.78 \pm 0.56$ & $-19.60$ & 0.057 \\
+& GP-LCB & 100\% & 100\% & $3.2 \pm 2.0$ & $6.6 \pm 2.1$ & $\mathbf{-19.95 \pm 0.00}$ & $\mathbf{-19.95}$ & 0.158 \\
+\midrule
+\multirow{3}{*}{C: Low-Friction}
+& Uniform Random & 100\% & 80\% & $3.2 \pm 2.0$ & $7.5 \pm 6.3$ & $-14.70 \pm 0.64$ & $-15.79$ & 0.061 \\
+& CMA-ES & 100\% & 100\% & $3.6 \pm 1.5$ & $11.6 \pm 4.7$ & $-17.11 \pm 0.55$ & $-17.87$ & 0.061 \\
+& GP-LCB & 100\% & 100\% & $3.2 \pm 2.0$ & $\mathbf{6.0 \pm 3.0}$ & $\mathbf{-17.92 \pm 0.09}$ & $\mathbf{-18.05}$ & 0.200 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!b]
+    \centering
+    \includegraphics[width=0.90\textwidth]{results/fig4_robustness_heatmaps.png}
+    \caption{2D parameter-slice STL safety robustness heatmaps ($21 \times 21$ grids) with $\rhoSafe = 0$ contours and worst points.}
+    \label{fig:heatmaps}
+\end{figure*}
+
+\subsection{Safety vs.\ Non-Safety STL and $\text{LTL}_f$ Profile}
+\begin{figure*}[!t]
+    \centering
+    \includegraphics[width=0.80\textwidth]{results/fig3_all_counterexample_traces.png}
+    \caption{Worst-case counterexample traces across Scenarios A, B, and C showing headway, velocity, lateral cut-in position, and $\rhoSafe(t)$.}
+    \label{fig:traces}
+\end{figure*}
+Tables~\ref{tab:stl_ltl_profile} and~\ref{tab:targeted_ns} summarize the 60-sample Monte Carlo tests and targeted GP-LCB non-safety falsification across the three specs:
+\begin{itemize}
+    \item \textbf{Safe runs that fail non-safety specs:} In Scenario A, $30.0\%$ of runs pass headway safety ($\rhoSafe \ge 0$), yet $18.3\%$ of all runs pass safety while failing conditional progress (\texttt{Safe$\land\neg$NS} $= 18.3\%$; $35.0\%$ progress $\text{LTL}_f$ pass rate). A safety-only monitor misses all of these cases.
+    \item \textbf{No false comfort/progress conflicts:} In Scenarios B and C, both conditional comfort and conditional progress pass $100.0\%$ of the time in $\text{LTL}_f$ (mean $\rhoNS = +1.11$ and $+1.00$), showing that braking for a decelerating lead vehicle no longer triggers spurious failures.
+    \item \textbf{Soundness and targeted progress search:} STL-to-$\text{LTL}_f$ soundness held on $100.0\%$ of the 180 rollouts. Even though 60 random samples found $0\%$ STL progress failures in Scenarios B and C, running GP-LCB directly on \texttt{progress} (Table~\ref{tab:targeted_ns}) found genuine progress violations in all three scenarios ($\rho_{\text{progress}} = -3.06$ in A, $-0.60$ in B, and $-0.50$ in C). Non-emergency comfort held everywhere ($+1.07$ to $+1.51$).
+\end{itemize}
+
+\begin{table}[ht]
+\centering
+\caption{Safety vs.\ Non-Safety $\text{LTL}_f$ Satisfaction Rates \& Mean $\rhoNS$ (60 MC samples/scenario; STL--LTL Soundness $= 100\%$).}
+\label{tab:stl_ltl_profile}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Scen.} & \textbf{Safety LTL} & \textbf{Progress LTL} & \textbf{Comfort LTL} & \textbf{Safe$\land\neg$NS} & $\bar{\rho}_{\text{ns}}$ \\
+\midrule
+A & 30.0\% & 35.0\% & 100.0\% & \textbf{18.3\%} & $+0.18$ \\
+B & 61.7\% & 100.0\% & 100.0\% & 0.0\% & $+1.11$ \\
+C & 71.7\% & 100.0\% & 100.0\% & 0.0\% & $+1.00$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Targeted Non-Safety Falsification via GP-LCB (30 iters, Seed 42): Worst Robustness Found (First Violation Iteration).}
+\label{tab:targeted_ns}
+\scriptsize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+\textbf{Scenario} & \textbf{Progress $\rho_{\text{progress}}$} & \textbf{Comfort $\rho_{\text{comfort}}$} \\
+\midrule
+A: Cut-In & $\mathbf{-3.06}$ (iter 1) & $+1.51$ (none) \\
+B: Emerg.\ Brake & $\mathbf{-0.60}$ (iter 9) & $+1.07$ (none) \\
+C: Low-Friction & $\mathbf{-0.50}$ (iter 9) & $+1.12$ (none) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Quantitative STL vs.\ Boolean $\text{LTL}_f$ Guidance}
+Table~\ref{tab:stl_vs_ltl} and Fig.~\ref{fig:stl_ltl} compare GP-LCB (3 seeds $\times$ 30 iterations) driven by continuous STL robustness against a flat $+1/-1$ Boolean $\text{LTL}_f$ objective, measuring the \emph{actual} STL robustness at each run's worst sample:
+\begin{itemize}
+    \item \textbf{Deeper safety violations:} STL-guided GP-LCB reaches $-21.51\text{ m}$ (A), $-19.95\text{ m}$ (B), and $-17.97\text{ m}$ (C), while Boolean $\text{LTL}_f$ stalls at $-10.44\text{ m}$, $-8.18\text{ m}$, and $-9.09\text{ m}$. Once Boolean $\text{LTL}_f$ hits any violation, every failing point returns $-1.0$, so the GP has no slope to push further into the unsafe region.
+    \item \textbf{Non-safety discovery in B and C:} With quantitative STL, GP-LCB reaches $100\%$ non-safety falsification in all three scenarios ($-3.18$ in A, $-0.60$ in B, $-0.50$ in C). With Boolean $\text{LTL}_f$, it gets $0\%$ falsification in Scenarios B and C ($+1.11$ and $+1.05$) and only $-0.78 \pm 2.06$ in Scenario A, showing that continuous margins are needed when the failing region is small.
+\end{itemize}
+
+\begin{table}[ht]
+\centering
+\caption{Quantitative STL vs.\ Boolean $\text{LTL}_f$ Guidance (GP-LCB, 3 seeds $\times$ 30 iters; lower true $\rho$ = deeper fault).}
+\label{tab:stl_vs_ltl}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lllrrr@{}}
+\toprule
+\textbf{Scen.} & \textbf{Class} & \textbf{Guidance} & \textbf{Mean True $\rho$} & \textbf{Best $\rho$} & \textbf{Falsif.} \\
+\midrule
+\multirow{4}{*}{A}
+& Safety & Quant.\ STL & $\mathbf{-21.51 \pm 0.01}$ & $\mathbf{-21.53}$ & 100\% \\
+& Safety & Bool.\ $\text{LTL}_f$ & $-10.44 \pm 5.08$ & $-14.55$ & 100\% \\
+& Non-Safety & Quant.\ STL & $\mathbf{-3.18 \pm 0.03}$ & $\mathbf{-3.20}$ & 100\% \\
+& Non-Safety & Bool.\ $\text{LTL}_f$ & $-0.78 \pm 2.06$ & $-2.29$ & 100\% \\
+\midrule
+\multirow{4}{*}{B}
+& Safety & Quant.\ STL & $\mathbf{-19.95 \pm 0.00}$ & $\mathbf{-19.95}$ & 100\% \\
+& Safety & Bool.\ $\text{LTL}_f$ & $-8.18 \pm 3.25$ & $-12.52$ & 100\% \\
+& Non-Safety & Quant.\ STL & $\mathbf{-0.60 \pm 0.00}$ & $\mathbf{-0.60}$ & \textbf{100\%} \\
+& Non-Safety & Bool.\ $\text{LTL}_f$ & $+1.11 \pm 0.18$ & $+0.86$ & 0\% \\
+\midrule
+\multirow{4}{*}{C}
+& Safety & Quant.\ STL & $\mathbf{-17.97 \pm 0.08}$ & $\mathbf{-18.05}$ & 100\% \\
+& Safety & Bool.\ $\text{LTL}_f$ & $-9.09 \pm 4.06$ & $-14.09$ & 100\% \\
+& Non-Safety & Quant.\ STL & $\mathbf{-0.50 \pm 0.00}$ & $\mathbf{-0.50}$ & \textbf{100\%} \\
+& Non-Safety & Bool.\ $\text{LTL}_f$ & $+1.05 \pm 0.31$ & $+0.61$ & 0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[!b]
+    \centering
+    \includegraphics[width=0.90\textwidth]{results/fig6_stl_ltl_nonsafety.png}
+    \caption{Unified 3-spec STL and $\text{LTL}_f$ analysis: (left) mean STL robustness across Safety, Progress, and Comfort; (center) $\text{LTL}_f$ satisfaction rates; (right) quantitative STL vs.\ Boolean $\text{LTL}_f$ GP-LCB guidance.}
+    \label{fig:stl_ltl}
+\end{figure*}
+
+\subsection{STL-Guided Retraining Ablation and Monitor Latency}
+Table~\ref{tab:ablation} and Fig.~\ref{fig:ablation} compare Baseline PPO against both \emph{Safety-Only STL} ($w_{\text{stl}}=0.5, w_{\text{ns}}=0$) and \emph{Joint STL+NS} ($w_{\text{stl}}=0.5, w_{\text{ns}}=0.25$) fine-tuned policies ($151{,}552$ steps each):
+\begin{itemize}
+    \item \textbf{Collisions and worst-case safety:} Both retrained policies remove all collisions and hit $0.0\%$ safety violations in Scenarios B and C ($\bar{\rho}_{\text{safe}} = +7.27\text{ m}$). On the Safety-Only policy in Scenario B, Random Search ($0\%$, $+0.79\text{ m}$) and CMA-ES ($0\%$, $+0.52\text{ m}$) find no failures, whereas GP-LCB still finds a small boundary corner ($-1.97 \pm 0.00\text{ m}$, $100\%$ falsification) by following the smooth robustness trend toward the earliest, hardest braking point. Under Joint STL+NS retraining, even that Scenario B corner disappears ($0\%$ GP-LCB falsification across all 5 seeds, $\min \rhoSafe = +0.50\text{ m}$), and Scenario A worst-case GP-LCB depth improves from $-21.51\text{ m}$ (Baseline) and $-18.57\text{ m}$ (Safety-Only) to $-17.02\text{ m}$.
+    \item \textbf{Safety, progress, and comfort trade-off:} Safety-Only retraining makes the car slower on open highways (nominal speed drops from $16.11$ to $15.78\text{ m/s}$, $\rho_{\text{progress}}$ drops from $-2.85$ to $-3.25$) and increases Scenario A non-safety violations from $46.0\%$ to $61.0\%$ ($\bar{\rho}_{\text{ns}} = -0.52$). Adding non-safety shaping ($w_{\text{ns}} = 0.25$) brings nominal return up to $14.75$, increases cruising speed to $17.96\text{ m/s}$ ($\rho_{\text{progress}} = -0.47$), and moves Scenario A non-safety robustness to $+0.15$ ($43.0\%$ violations), with a moderate trade-off in Scenario A headway violations ($44.0\%$ vs.\ $31.0\%$) because the ego approaches cut-ins faster. In Scenarios B and C, Joint STL+NS passes $100\%$ of safety and progress $\text{LTL}_f$ checks while slightly exceeding the $3.0\text{ m/s}^2$ non-emergency comfort limit by $0.07$ and $0.04\text{ m/s}^2$ when braking early. In Boolean $\text{LTL}_f$, that tiny overshoot looks like a $21\%$--$27\%$ comfort pass rate, whereas STL robustness shows the violation is only $0.04$--$0.07\text{ m/s}^2$.
+\end{itemize}
+
+\begin{table}[ht]
+\centering
+\caption{3-Way Retraining Ablation: Baseline vs.\ Safety-Only STL vs.\ Joint STL+NS (100 MC samples \& 5-seed GP-LCB).}
+\label{tab:ablation}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+\textbf{Scen.} & \textbf{Policy} & \textbf{S-Viol} & \textbf{NS-Viol} & \textbf{Coll.} & $\bar{\rho}_{\text{safe}}$ & $\bar{\rho}_{\text{ns}}$ & \textbf{LCB Min} \\
+\midrule
+\multirow{3}{*}{A}
+& Baseline & 68.0\% & 46.0\% & 0.0\% & $-4.91$ & $-0.02$ & $-21.51$ \\
+& Safety-Only & \textbf{31.0\%} & 61.0\% & 0.0\% & $\mathbf{+3.84}$ & $-0.52$ & $-18.57$ \\
+& Joint STL+NS & 44.0\% & \textbf{43.0\%} & 0.0\% & $+1.32$ & $\mathbf{+0.15}$ & $\mathbf{-17.02}$ \\
+\midrule
+\multirow{3}{*}{B}
+& Baseline & 37.0\% & \textbf{1.0\%} & 15.0\% & $+0.66$ & $\mathbf{+1.08}$ & $-19.95$ \\
+& Safety-Only & \textbf{0.0\%} & 5.0\% & \textbf{0.0\%} & $\mathbf{+7.27}$ & $+0.18$ & $-1.97$ \\
+& Joint STL+NS & \textbf{0.0\%} & 79.0\% & \textbf{0.0\%} & $\mathbf{+7.27}$ & $-0.07$ & $\mathbf{+0.50}$ \\
+\midrule
+\multirow{3}{*}{C}
+& Baseline & 28.0\% & \textbf{1.0\%} & 10.0\% & $+2.76$ & $\mathbf{+0.96}$ & $-17.92$ \\
+& Safety-Only & \textbf{0.0\%} & 19.0\% & \textbf{0.0\%} & $\mathbf{+7.27}$ & $+0.12$ & $\mathbf{+0.50}$ \\
+& Joint STL+NS & \textbf{0.0\%} & 73.0\% & \textbf{0.0\%} & $\mathbf{+7.27}$ & $-0.04$ & $\mathbf{+0.50}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=\columnwidth]{results/fig5_ablation_comparison.png}
+    \caption{100-sample Monte Carlo ablation: Baseline PPO vs.\ Joint STL+NS Retrained PPO.}
+    \label{fig:ablation}
+\end{figure}
+
+Table~\ref{tab:latency} reports pure-NumPy monitor latency over 500 runs on a 161-step trajectory: safety STL takes $0.018\text{ ms}$, all 3 $\text{LTL}_f$ specs take $0.078\text{ ms}$, non-safety STL takes $0.192\text{ ms}$, and unified composite evaluation takes $0.302\text{ ms}$ ($<1\%$ of the $50\text{ ms}$ control step).
+
+\begin{table}[ht]
+\centering
+\caption{Monitor Runtime Latency (500 runs, 161-step trace, $\Delta t = 0.05\text{ s}$).}
+\label{tab:latency}
+\scriptsize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Monitor Method} & \textbf{Mean (ms)} & \textbf{Med.\ (ms)} & \textbf{P95 (ms)} & \textbf{Max (ms)} \\
+\midrule
+\texttt{STL eval\_safety} & 0.0180 & 0.0160 & 0.0290 & 0.0871 \\
+\texttt{LTL eval\_all} (3 specs) & 0.0782 & 0.0670 & 0.1424 & 0.2711 \\
+\texttt{STL eval\_nonsafety} & 0.1922 & 0.1689 & 0.3374 & 0.5942 \\
+\texttt{Unified eval\_composite} & 0.3019 & 0.2602 & 0.5674 & 1.5591 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+% =====================================================================
+
+First, the kinematic bicycle model is a simplified plant that only captures basic longitudinal braking limits under low friction; using a higher-order vehicle model would let us test steering and lateral-stability specs as well. Second, tuning the shaping weights $(w_{\text{stl}}, w_{\text{ns}})$ or adding an episode-end trajectory STL bonus could remove the small $0.04$--$0.07\text{ m/s}^2$ comfort overshoot seen in Joint STL+NS retraining. Finally, adding multiple surrounding vehicles and an online streaming monitor like RTAMT~\cite{yamaguchi2025} would let us test richer multi-lane driving rules.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =====================================================================
+
+In this project, we built a 3-specification STL and $\text{LTL}_f$ monitoring, falsification, and retraining pipeline for PPO highway driving covering Safety, Conditional Progress, and Conditional Comfort. Evaluating both STL and $\text{LTL}_f$ over shared atomic propositions showed that $18.3\%$ of cut-in runs stay safe while failing progress, that quantitative STL gives GP-LCB $100\%$ vs.\ $0\%$ non-safety falsification in emergency and low-friction braking and $2\times$--$4\times$ deeper violations in cut-ins, and that the combined NumPy monitor runs in $0.302\text{ ms}$ with $100\%$ empirical soundness. Finally, our 3-way retraining ablation showed that combining safety and non-safety STL shaping removes all collisions and achieves $0\%$ GP-LCB falsification in emergency and low-friction braking while raising nominal cruising speed and improving cut-in non-safety robustness.
+
+% =====================================================================
+\section*{Acknowledgment and External Resources}
+% =====================================================================
+
+This project builds upon open-source scientific Python libraries: PyTorch~\cite{paszke2019} for the Actor-Critic network and PPO optimization, Gymnasium~\cite{towers2024} for the RL environment interface, NumPy~\cite{harris2020} and SciPy~\cite{virtanen2020} for vectorized temporal-logic evaluation and L-BFGS-B acquisition optimization, scikit-learn~\cite{pedregosa2011} for Mat\'ern-5/2 Gaussian Process regression, \texttt{pycma}~\cite{hansen2019} for CMA-ES optimization, and Matplotlib~\cite{hunter2007} for figure generation. Foundational temporal-logic and falsification theory draws from~\cite{fainekos2009,donze2010,tuncali2018,corso2021,yamaguchi2025,degiacomo2013}.
+
+\section*{Generative AI Use Declaration}
+
+In accordance with course academic integrity guidelines, Generative AI (Google Antigravity and Claude Code) was used in development and writing assistant during this project. Specifically, GenAI assisted with: (i) designing and refactoring the $\text{LTL}_f$ module (\texttt{stl/ltl.py}) and non-safety STL operators (\texttt{stl/robustness.py}); (ii) creating figures and plotting scripts, and (iii) drafting and formatting this IEEE-style LaTeX report.
+
+% =====================================================================
+\begin{thebibliography}{16}
+
+\bibitem{fainekos2009}
+G.~E. Fainekos and G.~J. Pappas, ``Robustness of temporal logic specifications for continuous-time signals,'' \emph{Theoretical Computer Science}, vol.~410, no.~42, pp.~4262--4291, 2009.
+
+\bibitem{donze2010}
+A.~Donz\'e and O.~Maler, ``Robust satisfaction of temporal logic over real-valued signals,'' in \emph{Proc.\ FORMATS}, pp.~92--106, 2010.
+
+\bibitem{tuncali2018}
+C.~E. Tuncali, G.~Fainekos, H.~Ito, and J.~Kapinski, ``Simulation-based adversarial test generation for autonomous vehicles with machine learning components,'' in \emph{Proc.\ IEEE IV}, pp.~1555--1562, 2018.
+
+\bibitem{corso2021}
+A.~Corso, R.~Moss, M.~Koren, R.~Lee, and M.~Kochenderfer, ``A survey of algorithms for black-box safety validation of cyber-physical systems,'' \emph{JAIR}, vol.~72, pp.~377--428, 2021.
+
+\bibitem{yamaguchi2025}
+T.~Yamaguchi, B.~Hoxha, D.~Prokhorov, and J.~Deshmukh, ``RTAMT: Online robustness monitors from STL,'' tool documentation, 2025.
+
+\bibitem{degiacomo2013}
+G.~De~Giacomo and M.~Y. Vardi, ``Linear temporal logic and linear dynamic logic on finite traces,'' in \emph{Proc.\ IJCAI}, pp.~854--860, 2013.
+
+\bibitem{schulman2017}
+J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov, ``Proximal policy optimization algorithms,'' \emph{arXiv:1707.06347}, 2017.
+
+\bibitem{hansen2001}
+N.~Hansen and A.~Ostermeier, ``Completely derandomized self-adaptation in evolution strategies,'' \emph{Evolutionary Computation}, vol.~9, no.~2, pp.~159--195, 2001.
+
+\bibitem{srinivas2010}
+N.~Srinivas, A.~Krause, S.~M. Kakade, and M.~Seeger, ``Gaussian process optimization in the bandit setting: No regret and experimental design,'' in \emph{Proc.\ ICML}, pp.~1015--1022, 2010.
+
+\bibitem{paszke2019}
+A.~Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,'' in \emph{Proc.\ NeurIPS}, 2019.
+
+\bibitem{towers2024}
+M.~Towers \emph{et al.}, ``Gymnasium: A standard interface for reinforcement learning environments,'' \emph{arXiv:2407.17032}, 2024.
+
+\bibitem{harris2020}
+C.~R. Harris \emph{et al.}, ``Array programming with NumPy,'' \emph{Nature}, vol.~585, pp.~357--362, 2020.
+
+\bibitem{virtanen2020}
+P.~Virtanen \emph{et al.}, ``SciPy 1.0: Fundamental algorithms for scientific computing in Python,'' \emph{Nature Methods}, vol.~17, pp.~261--272, 2020.
+
+\bibitem{pedregosa2011}
+F.~Pedregosa \emph{et al.}, ``Scikit-learn: Machine learning in Python,'' \emph{JMLR}, vol.~12, pp.~2825--2830, 2011.
+
+\bibitem{hansen2019}
+N.~Hansen, Y.~Akimoto, and P.~Baudis, ``CMA-ES/pycma on GitHub,'' Zenodo, doi:10.5281/zenodo.2559634, 2019.
+
+\bibitem{hunter2007}
+J.~D. Hunter, ``Matplotlib: A 2D graphics environment,'' \emph{Computing in Science \& Engineering}, vol.~9, no.~3, pp.~90--95, 2007.
+
+\end{thebibliography}
+
+% =====================================================================
+\onecolumn
+\appendices
+
+\section{Finite-Trace $\text{LTL}_f$ Monitor and Atomic Propositions}
+\label{app:ltl}
+
+Listing~\ref{lst:ltl_ops} presents the finite-trace $\text{LTL}_f$ formula AST and backward evaluators from \texttt{stl/ltl.py}. Listing~\ref{lst:ltl_specs} shows \texttt{extract\_atomic\_propositions} and the three core $\text{LTL}_f$ specifications (Safety, Conditional Progress, Conditional Comfort) sharing identical thresholds with \texttt{STLMonitor}.
+
+\begin{lstlisting}[caption={Finite-trace $\text{LTL}_f$ AST base class and temporal operators (\texttt{stl/ltl.py}).}, label={lst:ltl_ops}]
+class LTLFormula:
+    def eval_trace(self, aps: Dict[str, np.ndarray]) -> np.ndarray:
+        raise NotImplementedError
+
+    def satisfied(self, aps: Dict[str, np.ndarray]) -> bool:
+        res = self.eval_trace(aps)
+        return bool(res[0]) if len(res) > 0 else False
+
+    def __invert__(self):        return Not(self)
+    def __and__(self, other):    return And(self, other)
+    def __or__(self, other):     return Or(self, other)
+    def __rshift__(self, other): return Implies(self, other)
+
+
+class Next(LTLFormula):
+    """Strong Next (X phi): true at t iff t + 1 < T and phi holds at t + 1."""
+    def eval_trace(self, aps):
+        val = self.sub.eval_trace(aps)
+        out = np.zeros_like(val, dtype=bool)
+        if len(val) > 1:
+            out[:-1] = val[1:]
+        return out
+
+
+class Always(LTLFormula):
+    """Globally (G phi): out[t] = AND_{k=t}^{T-1} phi[k]."""
+    def eval_trace(self, aps):
+        val = self.sub.eval_trace(aps)
+        return np.logical_and.accumulate(val[::-1])[::-1]
+
+
+class Eventually(LTLFormula):
+    """Finally (F phi): out[t] = OR_{k=t}^{T-1} phi[k]."""
+    def eval_trace(self, aps):
+        val = self.sub.eval_trace(aps)
+        return np.logical_or.accumulate(val[::-1])[::-1]
+
+
+class Until(LTLFormula):
+    """Strong Until (phi U psi) via backward dynamic programming."""
+    def eval_trace(self, aps):
+        p = self.left.eval_trace(aps)
+        q = self.right.eval_trace(aps)
+        n = len(p)
+        out = np.zeros(n, dtype=bool)
+        if n == 0:
+            return out
+        out[-1] = q[-1]
+        for t in range(n - 2, -1, -1):
+            out[t] = q[t] or (p[t] and out[t + 1])
+        return out
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Atomic proposition extraction and 3-spec $\text{LTL}_f$ suite (\texttt{stl/ltl.py}).}, label={lst:ltl_specs}]
+def extract_atomic_propositions(self, traj) -> Dict[str, np.ndarray]:
+    d_rel, v_ego = traj.get("d_rel"), traj.get("v_ego")
+    a, delta     = traj.get("a"), traj.get("delta")
+    y_ego        = traj.get("y_ego")
+    v_lead, y_l  = traj.get("v_lead"), traj.get("y_lead")
+
+    in_lane  = np.abs(y_l - y_ego) < self.lane_half_width
+    blocking = in_lane & (d_rel > -LONGITUDINAL_OVERLAP_M)
+    d_eff    = np.where(blocking, d_rel, self.d_sense)
+    margin   = d_eff - (self.tau_headway * v_ego + self.d_min)
+
+    d_clr = self.tau_headway * self.v_des + self.d_min
+    road_clear = (~blocking) | (
+        (v_lead >= self.v_des - self.v_margin) & (d_eff >= d_clr)
+    )
+    emerg = blocking & (
+        (margin < self.emergency_margin) | ((v_lead - v_ego) < -3.0)
+    )
+    return {
+        "lead_blocking": blocking,
+        "safe_headway":  margin >= 0.0,
+        "road_clear":    road_clear,
+        "cruising":      v_ego >= (self.v_des - self.v_margin),
+        "emergency":     emerg,
+        "comfortable":   (np.abs(a) <= self.a_comfort_max)
+                         & (np.abs(delta) <= self.delta_max),
+    }
+
+# 3 Core Automotive LTLf Formulas:
+# ltl_safety:   G(AP("lead_blocking") >> AP("safe_headway"))
+# ltl_progress: G(AP("road_clear") >> F(AP("cruising") | ~AP("road_clear")))
+# ltl_comfort:  G((~AP("emergency")) >> AP("comfortable"))
+\end{lstlisting}
+
+\section{Quantitative STL Monitor and STL--$\text{LTL}_f$ Bridge}
+\label{app:stl}
+
+Listing~\ref{lst:stl_ops} implements the vectorized Donz\'e--Maler~\cite{donze2010} quantitative STL operators in \texttt{stl/robustness.py}. Listing~\ref{lst:stl_eval} shows the three specification evaluators (Safety, Conditional Progress, Conditional Comfort) and unified \texttt{eval\_composite} bridge with runtime Proposition~\ref{prop:sound} soundness verification.
+
+\begin{lstlisting}[caption={Vectorized quantitative STL operators (\texttt{stl/robustness.py}).}, label={lst:stl_ops}]
+@staticmethod
+def implies(ant: np.ndarray, cons: np.ndarray) -> np.ndarray:
+    return np.maximum(
+        -np.asarray(ant, dtype=np.float64),
+        np.asarray(cons, dtype=np.float64),
+    )
+
+@staticmethod
+def _window_reduce(time, signal, a, b, reducer, pad) -> np.ndarray:
+    n = len(time)
+    lo = np.searchsorted(time, time + a - _TIME_TOL, side="left")
+    hi = np.searchsorted(time, time + b + _TIME_TOL, side="right")
+    width = int(np.max(hi - lo)) if n else 0
+    if width <= 0:
+        return np.full(n, signal[-1], dtype=np.float64)
+    padded = np.concatenate([signal, np.full(width, pad)])
+    idx = lo[:, None] + np.arange(width)[None, :]
+    windows = np.where(idx < hi[:, None], padded[idx], pad)
+    return np.where(hi > lo, reducer(windows, axis=1), signal[-1])
+
+@classmethod
+def response(cls, time, trigger, target, horizon):
+    f_targ = cls.bounded_eventually(time, target, 0.0, horizon)
+    imp = cls.implies(trigger, f_targ)
+    mask = time <= (time[-1] - horizon + _TIME_TOL)
+    rho = float(np.min(imp[mask])) if np.any(mask) else float(np.min(imp))
+    return rho, imp
+\end{lstlisting}
+
+\begin{lstlisting}[caption={3-spec STL evaluation and unified STL--$\text{LTL}_f$ bridge (\texttt{stl/robustness.py}).}, label={lst:stl_eval}]
+def eval_safety(self, traj: STLTrajectory):
+    _, _, pred_safety = self._effective_headway(traj)
+    return float(np.min(pred_safety)), pred_safety
+
+def eval_progress(self, traj: STLTrajectory, conditional: bool = True):
+    pred_v = traj.get("v_ego") - (self.v_des - self.v_margin)
+    d_eff, blocking, _ = self._effective_headway(traj)
+    pred_clr = self._pred_road_clear(traj, d_eff, blocking)
+    target = self.disj(pred_v, -pred_clr)
+    return self.response(traj.time, pred_clr, target, self.tau_progress)
+
+def eval_comfort(self, traj: STLTrajectory, conditional: bool = True):
+    a, delta = traj.get("a"), traj.get("delta")
+    pred_a = self.a_comfort_max - np.abs(a)
+    scale  = self.a_comfort_max / max(self.delta_max, 1e-6)
+    pred_d = (self.delta_max - np.abs(delta)) * scale
+    pred_raw = np.minimum(pred_a, pred_d)
+    _, blocking, margin = self._effective_headway(traj)
+    pred_not_emerg = -self._pred_emergency(traj, blocking, margin)
+    pred_comf = self.implies(pred_not_emerg, pred_raw)
+    return float(np.min(pred_comf)), pred_comf
+
+def eval_composite(self, traj: STLTrajectory) -> Dict[str, Any]:
+    rho_safe, _ = self.eval_safety(traj)
+    ns  = self.eval_nonsafety(traj)
+    ltl = self.ltl_monitor.eval_all(traj)
+    rho_total = min(rho_safe, 0.5 * ns["rho_nonsafety"])
+    sound = (
+        ((not (rho_safe > 0.0))            or bool(ltl["ltl_safety"]))
+        and ((not (ns["rho_comfort"] > 0)) or bool(ltl["ltl_comfort"]))
+    )
+    return {
+        "rho_total": rho_total, "rho_safe": rho_safe,
+        **ns, **ltl, "stl_ltl_sound": bool(sound),
+    }
+\end{lstlisting}
+
+\section{Falsification, Dynamics, and STL Reward Shaping}
+\label{app:falsif_shaping}
+
+Listing~\ref{lst:bo} shows the GP-LCB Bayesian Optimization acquisition loop over $[0,1]^d$ in \texttt{falsification/adversarial\_engine.py}. Listing~\ref{lst:shaping} presents both the safety and non-safety STL reward shaping in \texttt{envs/highway\_driving\_env.py} alongside the friction-saturated kinematic bicycle derivatives in \texttt{models/vehicle.py}.
+
+\begin{lstlisting}[caption={GP-LCB acquisition optimization in $[0,1]^d$ (\texttt{falsification/adversarial\_engine.py}).}, label={lst:bo}]
+kernel = Matern(
+    length_scale=np.ones(dim),
+    length_scale_bounds=(1e-2, 1e2),
+    nu=2.5,
+)
+gp = GaussianProcessRegressor(
+    kernel=kernel,
+    n_restarts_optimizer=3,
+    alpha=1e-4,
+    normalize_y=True,
+    random_state=self.seed,
+)
+
+for _ in range(n_init, n_iterations):
+    X_arr, y_arr = np.array(X_train), np.array(y_train)
+    gp.fit(X_arr, y_arr)
+
+    def eval_acq(pts: np.ndarray) -> np.ndarray:
+        mu, sig = gp.predict(pts, return_std=True)
+        return mu - kappa * sig
+
+    cands = rng.random((500, dim))
+    top5  = np.argsort(eval_acq(cands))[:5]
+    best_u, best_val = None, float("inf")
+    for idx in top5:
+        opt = minimize(
+            lambda x: float(eval_acq(x[None, :])[0]),
+            cands[idx],
+            method="L-BFGS-B",
+            bounds=[(0.0, 1.0)] * dim,
+        )
+        u_c = np.clip(opt.x, 0.0, 1.0)
+        if np.min(np.linalg.norm(X_arr - u_c, axis=1)) >= min_dist:
+            if opt.fun < best_val:
+                best_val, best_u = float(opt.fun), u_c
+
+    cost = self._evaluate_and_record(
+        res, self.domain.from_unit(best_u), t_start, "BO-LCB"
+    )
+    X_train.append(best_u)
+    y_train.append(cost)
+\end{lstlisting}
+
+\begin{lstlisting}[caption={Safety/non-safety STL reward shaping (\texttt{envs/highway\_driving\_env.py}) and friction-limited bicycle ODEs (\texttt{models/vehicle.py}).}, label={lst:shaping}]
+# 1. Safety STL shaping (w_stl = 0.5 during retraining)
+r_stl = 0.0
+if self.stl_reward_weight > 0.0 and lead_blocking:
+    if headway_margin < 0.0:
+        r_stl = -self.stl_reward_weight * (
+            abs(headway_margin) / 5.0 + 0.5 * (headway_margin / 10.0) ** 2
+        )
+    elif headway_margin < 4.0 and v_rel < -1.0:
+        r_stl = -self.stl_reward_weight * 0.15 * (
+            (4.0 - headway_margin) / 4.0
+        ) * abs(v_rel) / 5.0
+
+# 2. Non-safety STL shaping (w_ns = 0.25: progress & comfort)
+r_stl_ns = 0.0
+if self.stl_nonsafety_weight > 0.0:
+    v_min = self.v_des - 4.0
+    d_clr = self.tau_headway * self.v_des + self.d_min
+    road_clear = (not lead_blocking) or (
+        self.lead_model.state.v >= v_min and d_rel >= d_clr
+    )
+    if road_clear and self.ego_state.v < v_min:
+        r_stl_ns -= self.stl_nonsafety_weight * 0.4 * (
+            (v_min - self.ego_state.v) / 4.0
+        )
+    is_emerg = lead_blocking and (headway_margin < 2.0 or v_rel < -3.0)
+    if not is_emerg:
+        if abs(a) > 3.0:
+            r_stl_ns -= self.stl_nonsafety_weight * 0.25 * (abs(a) - 3.0)
+        if abs(delta) > np.deg2rad(20.0):
+            r_stl_ns -= self.stl_nonsafety_weight * 0.5 * (
+                abs(delta) - np.deg2rad(20.0)
+            )
+
+# 3. Kinematic bicycle ODE with tire friction cap mu*g (models/vehicle.py)
+def compute_derivatives(self, state, a, delta, mu=1.0):
+    max_a  = mu * 9.81
+    d_clip = np.clip(delta, -self.max_steer, self.max_steer)
+    beta   = np.arctan((self.lr / self.L) * np.tan(d_clip))
+    a_eff  = np.clip(
+        a, max(self.min_accel, -max_a), min(self.max_accel, max_a)
+    )
+    v     = max(state.v, 0.0)
+    v_dot = 0.0 if (state.v <= 0.0 and a_eff < 0.0) else a_eff
+    return np.array([
+        v * np.cos(state.psi + beta),
+        v * np.sin(state.psi + beta),
+        (v / self.lr) * np.sin(beta),
+        v_dot,
+    ]), a_eff, d_clip
+\end{lstlisting}
+
+\end{document}
